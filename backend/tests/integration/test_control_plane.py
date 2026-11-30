@@ -18,7 +18,14 @@ def test_migration_roundtrip(make_schema):
     schema = make_schema()
     config = alembic_config(schema)
     engine = build_engine(get_settings(), schema)
-    expected = {"users", "workspaces", "workspace_members", "audit_events"}
+    expected = {
+        "users",
+        "workspaces",
+        "workspace_members",
+        "audit_events",
+        "data_sources",
+        "semantic_datasets",
+    }
     try:
         command.upgrade(config, "head")
         assert expected <= set(inspect(engine).get_table_names(schema=schema))

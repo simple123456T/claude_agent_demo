@@ -72,9 +72,9 @@ def visible_parts(dataset: DatasetDefinition, policy: AccessPolicy) -> Visible:
     return Visible(dataset, metrics, dimensions)
 
 
-def catalog(registry: SemanticRegistry, workspace_slug: str) -> list[DatasetInfo]:
+def catalog(datasets: list[DatasetDefinition], workspace_slug: str) -> list[DatasetInfo]:
     result = []
-    for dataset in registry.all():
+    for dataset in datasets:
         visible = visible_parts(dataset, resolve_policy(workspace_slug, dataset))
         result.append(
             DatasetInfo(
@@ -147,18 +147,19 @@ def execute_spec(
     source: Literal["natural_language", "structured"],
     assumptions: list[str],
     timeout_ms: int,
+    dialect: str = DIALECT,
 ) -> AskResponse:
     spec = apply_default_order(spec, dataset)
-    compiled = compile_query(spec, dataset, policy, DIALECT)
+    compiled = compile_query(spec, dataset, policy, dialect)
     # Fetch one row beyond the limit so "there is more data" is known, not guessed from the
     # row count. The extra row is dropped; the SQL shown to the user is the one without it.
     probe_sql = compiled.expression.limit(compiled.row_limit + 1).sql(
-        dialect=DIALECT, pretty=True, identify=True
+        dialect=dialect, pretty=True, identify=True
     )
     raw = run_read_only(
         engine,
         probe_sql,
-        dialect=DIALECT,
+        dialect=dialect,
         max_rows=compiled.row_limit + 1,
         timeout_ms=timeout_ms,
     )
@@ -207,6 +208,7 @@ def fetch_dimension_values(
     *,
     timeout_ms: int,
     limit: int = 200,
+    dialect: str = DIALECT,
 ) -> DimensionValues:
     """Distinct values of one dimension, fetched through the same governed pipeline."""
 
@@ -216,9 +218,9 @@ def fetch_dimension_values(
         order_by=[OrderBy(field=dimension, direction=SortDirection.ASC)],
         limit=min(limit + 1, 500),
     )
-    compiled = compile_query(spec, dataset, policy, DIALECT)
+    compiled = compile_query(spec, dataset, policy, dialect)
     raw = run_read_only(
-        engine, compiled.sql, dialect=DIALECT, max_rows=compiled.row_limit, timeout_ms=timeout_ms
+        engine, compiled.sql, dialect=dialect, max_rows=compiled.row_limit, timeout_ms=timeout_ms
     )
     values = [str(row[0]) for row in raw.rows if row[0] is not None]
     return DimensionValues(
@@ -227,7 +229,7 @@ def fetch_dimension_values(
 
 
 def planner_value_hints(
-    engine: Engine, visible: Visible, policy: AccessPolicy, *, timeout_ms: int
+    engine: Engine, visible: Visible, policy: AccessPolicy, *, timeout_ms: int, dialect: str = DIALECT
 ) -> dict[str, list[str]]:
     """Valid filter values for low-cardinality dimensions, so the model maps 'east' to a real one."""
 
@@ -241,6 +243,7 @@ def planner_value_hints(
                 dimension,
                 timeout_ms=timeout_ms,
                 limit=LOW_CARDINALITY_LIMIT,
+                dialect=dialect,
             )
         except Exception:  # noqa: BLE001 - hints are best effort; planning can proceed without
             logger.warning("Could not load value hints for %s", dimension, exc_info=True)
@@ -258,14 +261,15 @@ def ask_natural_language(
     question: str,
     *,
     timeout_ms: int,
+    dialect: str = DIALECT,
 ) -> AskResponse:
     visible = visible_parts(dataset, policy)
-    hints = planner_value_hints(engine, visible, policy, timeout_ms=timeout_ms)
+    hints = planner_value_hints(engine, visible, policy, timeout_ms=timeout_ms, dialect=dialect)
 
     def validate(candidate: QuerySpec) -> None:
         if candidate.dataset != dataset.name:
             raise QueryValidationError(f"dataset 必须是 {dataset.name}")
-        compile_query(candidate, dataset, policy, DIALECT)
+        compile_query(candidate, dataset, policy, dialect)
 
     plan = planner.plan(
         question,
@@ -294,4 +298,5 @@ def ask_natural_language(
         source="natural_language",
         assumptions=plan.assumptions,
         timeout_ms=timeout_ms,
+        dialect=dialect,
     )

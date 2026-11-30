@@ -8,14 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.routes.query import get_query_engine, get_registry
 from app.core.config import Settings, get_settings
 from app.db.models import AuditEvent, Workspace
 from app.db.session import get_db
-from app.demo.dataset import build_demo_dataset
 from app.demo.seed import DEMO_WORKSPACE_SLUG, seed_demo_workspace
 from app.main import app
-from app.semantic.registry import SemanticRegistry
 
 pytestmark = pytest.mark.postgres
 
@@ -27,16 +24,12 @@ def make_client(engine, demo_schema, *, host: str, **setting_overrides) -> Itera
         with factory() as session:
             yield session
 
-    registry = SemanticRegistry()
-    registry.register(build_demo_dataset(demo_schema))
     settings = get_settings().model_copy(
         update={"oidc_issuer": None, "oidc_audience": None, "oidc_client_id": None,
                 "model_base_url": None, "model_name": None, **setting_overrides}
     )
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_settings] = lambda: settings
-    app.dependency_overrides[get_registry] = lambda: registry
-    app.dependency_overrides[get_query_engine] = lambda: engine
     try:
         # Note: no get_verifier override - the real dev identity provider is exercised.
         with TestClient(app, client=(host, 50000)) as client:

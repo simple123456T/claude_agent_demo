@@ -5,12 +5,15 @@ so a passing test means the answer is correct, not merely that something came ba
 """
 
 import json
+import uuid
 
 import pytest
 from sqlalchemy import select, text
 
 from app.api.routes.query import get_planner_factory
-from app.db.models import AuditEvent
+from app.core.config import get_settings
+from app.db.models import AuditEvent, Workspace
+from app.demo.metadata import ensure_demo_metadata
 from app.execution.runner import QueryTimeout, run_read_only
 from app.llm.client import ModelUnavailable
 from app.llm.planner import Planner
@@ -37,7 +40,7 @@ def use_model(*replies):
 
 
 @pytest.fixture
-def workspace(client, auth, unique):
+def workspace(client, auth, unique, db, demo_schema):
     """A workspace with an analyst and a viewer; returns ids and subjects."""
 
     created = client.post(
@@ -55,6 +58,17 @@ def workspace(client, auth, unique):
             headers=auth(BOOTSTRAP_ADMIN),
         )
         assert response.status_code == 200
+    admin_id = uuid.UUID(
+        client.get("/api/v1/me", headers=auth(BOOTSTRAP_ADMIN)).json()["id"]
+    )
+    ensure_demo_metadata(
+        db,
+        get_settings(),
+        db.get(Workspace, uuid.UUID(ws_id)),
+        actor_user_id=admin_id,
+        schema=demo_schema,
+    )
+    db.commit()
     return {"id": ws_id, "analyst": analyst, "viewer": viewer, "admin": BOOTSTRAP_ADMIN}
 
 
@@ -94,7 +108,7 @@ def test_total_revenue_matches_the_database(client, auth, workspace, truth):
     assert body["chart"]["kind"] == "stat"
     assert f"{expected:,.2f}" in body["summary"]
     assert body["evidence"]["row_count"] == 1
-    assert body["evidence"]["semantic_version"] == "2026.11.1"
+    assert body["evidence"]["semantic_version"] == "1"
     assert body["evidence"]["source"] == "structured"
 
 

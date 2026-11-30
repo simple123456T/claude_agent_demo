@@ -12,23 +12,25 @@ import pytest
 from alembic import command
 from alembic.config import Config
 from fastapi.testclient import TestClient
+from pydantic import SecretStr
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
 from sqlalchemy.orm import Session, sessionmaker
 
-from app.api.routes.query import get_query_engine, get_registry
 from app.core.config import get_settings
+from app.core.crypto import generate_secret_key
+from app.datasources.service import source_engines
 from app.db.session import build_engine, get_db
-from app.demo.dataset import build_demo_dataset
 from app.demo.seed import seed_demo_data
 from app.identity.dependencies import get_verifier
 from app.identity.oidc import OIDCVerifier, StaticKeyProvider
 from app.main import app
-from app.semantic.registry import SemanticRegistry
 from tests.tokens import AUDIENCE, ISSUER, generate_rsa_key, make_token
 
 BACKEND_DIR = Path(__file__).resolve().parents[2]
 BOOTSTRAP_ADMIN = "bootstrap-admin"
+# Test-process only key, independent of any developer or production secret.
+get_settings().datagent_secret_key = SecretStr(generate_secret_key())
 
 
 def alembic_config(schema: str) -> Config:
@@ -103,9 +105,6 @@ def client(engine: Engine, signing_key, demo_schema: str) -> Iterator[TestClient
         with factory() as session:
             yield session
 
-    registry = SemanticRegistry()
-    registry.register(build_demo_dataset(demo_schema))
-
     verifier = OIDCVerifier(
         issuer=ISSUER, audience=AUDIENCE, key_provider=StaticKeyProvider(signing_key.public_key())
     )
@@ -121,13 +120,12 @@ def client(engine: Engine, signing_key, demo_schema: str) -> Iterator[TestClient
     app.dependency_overrides[get_db] = override_db
     app.dependency_overrides[get_verifier] = lambda: verifier
     app.dependency_overrides[get_settings] = lambda: settings
-    app.dependency_overrides[get_registry] = lambda: registry
-    app.dependency_overrides[get_query_engine] = lambda: engine
     try:
         with TestClient(app) as test_client:
             yield test_client
     finally:
         app.dependency_overrides.clear()
+        source_engines.dispose_all()
 
 
 @pytest.fixture

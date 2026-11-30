@@ -42,6 +42,11 @@ class Settings(BaseSettings):
     query_timeout_ms: int = Field(default=15000, ge=1000, le=300000)
     demo_schema: str = Field(default="datagent_demo", pattern=SQL_IDENTIFIER_PATTERN)
 
+    # AES-256 key for data-source credentials; base64url encoded, 32 bytes after decoding.
+    datagent_secret_key: SecretStr | None = None
+    # Explicit outbound allowlist. Empty means loopback only in development and none in prod.
+    data_source_allowed_hosts: str = ""
+
     # Local-development sign-in. Only honoured when APP_ENV=development, requests come from
     # loopback, and no real OIDC provider is configured; refused outright in production.
     dev_auth_enabled: bool = False
@@ -64,6 +69,7 @@ class Settings(BaseSettings):
         "oidc_client_id",
         "oidc_client_secret",
         "oidc_jwks_url",
+        "datagent_secret_key",
         mode="before",
     )
     @classmethod
@@ -108,6 +114,16 @@ class Settings(BaseSettings):
         return frozenset(
             item.strip() for item in self.oidc_bootstrap_admin_subjects.split(",") if item.strip()
         )
+    @property
+    def allowed_data_source_hosts(self) -> frozenset[str]:
+        hosts = frozenset(
+            item.strip().lower().rstrip(".")
+            for item in self.data_source_allowed_hosts.split(",")
+            if item.strip()
+        )
+        if hosts or self.is_production:
+            return hosts
+        return frozenset({"127.0.0.1", "localhost", "::1"})
 
 
 @lru_cache

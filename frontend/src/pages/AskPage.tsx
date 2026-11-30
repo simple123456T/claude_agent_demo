@@ -111,6 +111,7 @@ export function AskPage() {
   const workspace = workspaces.find((w) => w.id === workspaceId);
 
   const [datasets, setDatasets] = useState<DatasetInfo[] | null>(null);
+  const [datasetName, setDatasetName] = useState<string | null>(null);
   const [datasetError, setDatasetError] = useState<string | null>(null);
   const [modelConfigured, setModelConfigured] = useState<boolean | null>(null);
   const [mode, setMode] = useState<Mode>("build");
@@ -134,6 +135,7 @@ export function AskPage() {
     if (!workspaceId) return;
     let cancelled = false;
     setDatasets(null);
+    setDatasetName(null);
     setDatasetError(null);
     setTurns([]);
     fetchDatasets(workspaceId)
@@ -150,7 +152,13 @@ export function AskPage() {
     bottom.current?.scrollIntoView({ behavior: "smooth", block: "end" });
   }, [turns.length]);
 
-  const dataset = datasets?.[0];
+  useEffect(() => {
+    if (datasets?.length && !datasets.some((item) => item.name === datasetName)) {
+      setDatasetName(datasets[0].name);
+    }
+  }, [datasets, datasetName]);
+
+  const dataset = datasets?.find((item) => item.name === datasetName) ?? datasets?.[0];
   const running = turns.some((turn) => turn.status === "loading");
 
   const run = useCallback(
@@ -233,9 +241,18 @@ export function AskPage() {
           ) : (
             <Tag color="blue">{workspace?.name}</Tag>
           )}
+          {datasets && datasets.length > 1 && dataset && (
+            <Select
+              value={dataset.name}
+              onChange={(value) => { setDatasetName(value); setTurns([]); }}
+              options={datasets.map((item) => ({ value: item.name, label: item.label }))}
+              style={{ minWidth: 180 }}
+              aria-label="选择数据集"
+            />
+          )}
           {dataset && (
             <span className="dataset-line">
-              数据集：<strong>{dataset.label}</strong>
+              {datasets?.length === 1 && <>数据集：<strong>{dataset.label}</strong></>}
               <span className="muted">（语义版本 {dataset.version}）</span>
             </span>
           )}
@@ -413,6 +430,7 @@ export function AskPage() {
           ) : (
             workspaceId && (
               <QueryBuilder
+                key={dataset.name}
                 dataset={dataset}
                 workspaceId={workspaceId}
                 running={running}

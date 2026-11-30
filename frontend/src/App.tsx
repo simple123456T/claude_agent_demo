@@ -1,6 +1,7 @@
 import { useState } from "react";
 import {
   ApiOutlined,
+  DatabaseOutlined,
   LineChartOutlined,
   LogoutOutlined,
   MessageOutlined,
@@ -11,14 +12,18 @@ import { AuthProvider, useAuth } from "./auth";
 import { AskPage } from "./pages/AskPage";
 import { LoginScreen } from "./pages/LoginScreen";
 import { OverviewPage } from "./pages/OverviewPage";
+import { DataManagementPage } from "./pages/DataManagementPage";
 import { roleLabel } from "./utils/roles";
 
 const { Header, Sider, Content } = Layout;
-type Page = "ask" | "overview";
+type Page = "ask" | "data" | "overview";
 
 function Shell() {
   const { me, logout } = useAuth();
   const [page, setPage] = useState<Page>("ask");
+  const canManageData = (me?.workspaces ?? []).some((workspace) =>
+    workspace.permissions.includes("datasource:manage") || workspace.permissions.includes("semantic:manage"),
+  );
 
   const roles = [
     ...(me?.is_org_admin ? ["组织管理员"] : []),
@@ -46,6 +51,7 @@ function Shell() {
           onClick={({ key }) => setPage(key as Page)}
           items={[
             { key: "ask", icon: <MessageOutlined />, label: "智能问数" },
+            ...(canManageData ? [{ key: "data", icon: <DatabaseOutlined />, label: "数据与语义" }] : []),
             { key: "overview", icon: <ApiOutlined />, label: "系统概览" },
           ]}
         />
@@ -53,7 +59,9 @@ function Shell() {
       </Sider>
       <Layout>
         <Header className="app-header">
-          <Typography.Text strong>{page === "ask" ? "智能问数" : "系统概览"}</Typography.Text>
+          <Typography.Text strong>
+            {page === "ask" ? "智能问数" : page === "data" ? "数据与语义" : "系统概览"}
+          </Typography.Text>
           <div className="user-box">
             <UserOutlined />
             <span className="user-name">{me?.display_name ?? me?.subject}</span>
@@ -68,7 +76,7 @@ function Shell() {
           </div>
         </Header>
         <Content className={`app-content ${page === "ask" ? "app-content-ask" : ""}`}>
-          {page === "ask" ? <AskPage /> : <OverviewPage />}
+          {page === "ask" ? <AskPage /> : page === "data" ? <DataManagementPage /> : <OverviewPage />}
         </Content>
       </Layout>
     </Layout>

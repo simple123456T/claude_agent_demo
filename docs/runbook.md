@@ -20,6 +20,8 @@ alembic -c backend/alembic.ini downgrade -1     # 回滚一个版本（会删除
 
 连接信息来自 `.env` 中的 `DATABASE_URL`。集成测试使用 `datagent_test_<随机>` 临时 schema，结束后自动删除，不会触碰 `datagent`。
 
+`0002_data_sources_semantics` 增加工作区级数据源与语义数据集。数据源凭据必须配置 `DATAGENT_SECRET_KEY` 才能加密保存；它是 base64url 编码的 32 字节密钥，丢失后已保存的数据源配置将无法解密，轮换或备份时必须单独保管。`DATA_SOURCE_ALLOWED_HOSTS` 使用逗号分隔的精确主机名；开发环境未设置时只允许回环地址，生产环境未设置时拒绝所有数据源主机。
+
 `audit_events` 由触发器保证只能追加。超级用户或表所有者仍可禁用触发器，所以生产环境应用必须使用**非表所有者**的数据库角色连接，迁移使用单独的所有者角色执行。
 
 ## 身份认证
@@ -61,7 +63,7 @@ PYTHONPATH=backend python -m app.demo.seed     # 重建演示数据（可重复�
 
 ## 查询执行
 
-- 每条查询在只读事务内执行，语句超时由 `QUERY_TIMEOUT_MS` 控制（默认 15 秒），超时返回 504。
+- PostgreSQL 在只读事务内执行并设置 `statement_timeout`；MySQL 使用 `START TRANSACTION READ ONLY` 与 `MAX_EXECUTION_TIME`；ClickHouse 使用查询级 `readonly=1` 和 `max_execution_time`。MySQL / ClickHouse 尚需在真实实例上验收。
 - 最多返回 500 行。实际多取 1 行来判断数据库是否还有更多数据；页面展示的 SQL 是不含这 1 行探测的版本。
 - 审计事件 `query.run` 记录问题、结构化查询、行数、耗时和语义版本，**不记录结果数据**；失败（超时、模型错误等）以 `outcome=failure` 单独留痕。
 

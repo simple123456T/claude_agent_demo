@@ -18,6 +18,7 @@ from app.core.config import SQL_IDENTIFIER_PATTERN, get_settings
 from app.db.models import User, Workspace, WorkspaceMember
 from app.db.session import get_engine
 from app.demo.dataset import DEMO_SCHEMA, DEMO_TABLE
+from app.demo.metadata import ensure_demo_metadata
 from app.identity.dev import DEV_IDENTITIES, DEV_ISSUER
 from app.identity.service import ensure_user
 from app.workspaces.permissions import WorkspaceRole
@@ -160,6 +161,14 @@ def seed_demo_workspace(db: Session) -> Workspace:
         else:
             member.role = role.value
 
+    settings = get_settings()
+    ensure_demo_metadata(
+        db,
+        settings,
+        workspace,
+        actor_user_id=users["dev-admin"].id,
+        schema=settings.demo_schema,
+    )
     record_event(
         db,
         action="demo.seed",

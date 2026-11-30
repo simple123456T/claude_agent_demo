@@ -1,6 +1,7 @@
 import logging
+import uuid
 from collections.abc import Callable
-from functools import lru_cache
+from dataclasses import dataclass
 from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -9,17 +10,19 @@ from sqlalchemy.orm import Session
 
 from app.audit.service import record_event, record_failure
 from app.core.config import Settings, get_settings
-from app.db.models import Workspace
-from app.db.session import get_db, get_engine
-from app.demo.dataset import build_demo_dataset
+from app.core.crypto import SecretKeyError
+from app.datasources import service as source_service
+from app.db.models import SemanticDataset, Workspace
+from app.db.session import get_db
 from app.execution.runner import QueryExecutionError, QueryTimeout
 from app.execution.sql_guard import SQLSafetyError
 from app.llm.client import ModelNotConfigured, ModelUnavailable, build_chat_client
 from app.llm.planner import PlanFailed, Planner
 from app.query import service
 from app.query.schemas import AskRequest, AskResponse, DatasetInfo, DimensionValues
+from app.semantic import persistence
 from app.semantic.compiler import QueryValidationError
-from app.semantic.registry import SemanticRegistry
+from app.semantic.registry import DatasetDefinition
 from app.workspaces.dependencies import WorkspaceContext, require_workspace_permission
 from app.workspaces.permissions import Permission
 
@@ -27,17 +30,12 @@ logger = logging.getLogger(__name__)
 router = APIRouter(prefix="/workspaces/{workspace_id}", tags=["query"])
 
 
-@lru_cache
-def get_registry() -> SemanticRegistry:
-    registry = SemanticRegistry()
-    registry.register(build_demo_dataset(get_settings().demo_schema))
-    return registry
-
-
-def get_query_engine() -> Engine:
-    # Governed queries currently run on the same PostgreSQL as the control plane. A separate
-    # read-only role per data source replaces this when real data sources are connected.
-    return get_engine()
+@dataclass(frozen=True)
+class ResolvedDataset:
+    record: SemanticDataset
+    definition: DatasetDefinition
+    engine: Engine
+    dialect: str
 
 
 def get_planner_factory(settings: Settings = Depends(get_settings)) -> Callable[[], Planner]:
@@ -60,12 +58,37 @@ def _error(status_code: int, code: str, message: str) -> HTTPException:
     return HTTPException(status_code=status_code, detail={"code": code, "message": message})
 
 
+def published_records(db: Session, workspace_id: uuid.UUID) -> list[SemanticDataset]:
+    return persistence.list_datasets(db, workspace_id, published_only=True)
+
+
+def pick_record(records: list[SemanticDataset], name: str | None) -> SemanticDataset:
+    if name:
+        record = next((item for item in records if item.name == name), None)
+        if record is None:
+            raise service.DatasetNotFound(name)
+        return record
+    if not records:
+        raise service.DatasetNotFound("")
+    if len(records) > 1:
+        raise service.AmbiguousDataset()
+    return records[0]
+
+
+def resolve_engine(settings: Settings, record: SemanticDataset) -> ResolvedDataset:
+    definition = DatasetDefinition.model_validate(record.definition)
+    engine = source_service.source_engines.get(settings, record.data_source)
+    return ResolvedDataset(record, definition, engine, record.data_source.engine)
+
+
 @router.get("/datasets", response_model=list[DatasetInfo])
 def list_datasets(
     ctx: WorkspaceContext = Depends(require_workspace_permission(Permission.QUERY_RUN)),
-    registry: SemanticRegistry = Depends(get_registry),
+    db: Session = Depends(get_db),
 ) -> list[DatasetInfo]:
-    return service.catalog(registry, ctx.workspace.slug)
+    records = published_records(db, ctx.workspace.id)
+    definitions = [DatasetDefinition.model_validate(item.definition) for item in records]
+    return service.catalog(definitions, ctx.workspace.slug)
 
 
 @router.get(
@@ -75,20 +98,31 @@ def dimension_values(
     dataset_name: str,
     dimension: str,
     ctx: WorkspaceContext = Depends(require_workspace_permission(Permission.QUERY_RUN)),
-    registry: SemanticRegistry = Depends(get_registry),
-    engine: Engine = Depends(get_query_engine),
     settings: Settings = Depends(get_settings),
+    db: Session = Depends(get_db),
 ) -> DimensionValues:
     try:
-        dataset = service.pick_dataset(registry, dataset_name)
+        record = persistence.get_dataset(db, ctx.workspace.id, dataset_name)
+        if record is None:
+            raise service.DatasetNotFound(dataset_name)
+        resolved = resolve_engine(settings, record)
     except service.DatasetNotFound as exc:
         raise _error(status.HTTP_404_NOT_FOUND, "dataset_not_found", "数据集不存在") from exc
+    except (source_service.DataSourceError, SecretKeyError) as exc:
+        raise _error(status.HTTP_502_BAD_GATEWAY, "datasource_unavailable", "数据源不可用") from exc
+
+    dataset = resolved.definition
     policy = service.resolve_policy(ctx.workspace.slug, dataset)
     if dimension not in service.visible_parts(dataset, policy).dimensions:
         raise _error(status.HTTP_404_NOT_FOUND, "dimension_not_found", "维度不存在")
     try:
         return service.fetch_dimension_values(
-            engine, dataset, policy, dimension, timeout_ms=settings.query_timeout_ms
+            resolved.engine,
+            dataset,
+            policy,
+            dimension,
+            timeout_ms=settings.query_timeout_ms,
+            dialect=resolved.dialect,
         )
     except QueryTimeout as exc:
         raise _error(status.HTTP_504_GATEWAY_TIMEOUT, "query_timeout", "查询超时") from exc
@@ -100,8 +134,6 @@ def dimension_values(
 def ask(
     body: AskRequest,
     ctx: WorkspaceContext = Depends(require_workspace_permission(Permission.QUERY_RUN)),
-    registry: SemanticRegistry = Depends(get_registry),
-    engine: Engine = Depends(get_query_engine),
     settings: Settings = Depends(get_settings),
     planner_factory: Callable[[], Planner] = Depends(get_planner_factory),
     db: Session = Depends(get_db),
@@ -121,8 +153,6 @@ def ask(
     }
 
     def fail(status_code: int, code: str, message: str) -> HTTPException:
-        """Audit the failure (in its own transaction) and build the client-facing error."""
-
         record_failure(
             db,
             action="query.run",
@@ -133,36 +163,40 @@ def ask(
 
     requested = body.dataset or (body.query.dataset if body.query else None)
     try:
-        dataset = service.pick_dataset(registry, requested)
+        record = pick_record(published_records(db, workspace.id), requested)
+        resolved = resolve_engine(settings, record)
     except service.DatasetNotFound as exc:
         raise fail(status.HTTP_404_NOT_FOUND, "dataset_not_found", "数据集不存在") from exc
     except service.AmbiguousDataset as exc:
-        raise fail(
-            422, "dataset_required", "请指定要查询的数据集"
-        ) from exc
-    policy = service.resolve_policy(workspace.slug, dataset)
+        raise fail(422, "dataset_required", "请指定要查询的数据集") from exc
+    except (source_service.DataSourceError, SecretKeyError) as exc:
+        raise fail(status.HTTP_502_BAD_GATEWAY, "datasource_unavailable", "数据源不可用") from exc
 
+    dataset = resolved.definition
+    policy = service.resolve_policy(workspace.slug, dataset)
     try:
         if body.query is not None:
             result = service.execute_spec(
-                engine,
+                resolved.engine,
                 dataset,
                 policy,
                 body.query,
                 source="structured",
                 assumptions=[],
                 timeout_ms=settings.query_timeout_ms,
+                dialect=resolved.dialect,
             )
         else:
             result = service.ask_natural_language(
-                engine,
+                resolved.engine,
                 planner_factory(),
                 dataset,
                 policy,
                 body.question or "",
                 timeout_ms=settings.query_timeout_ms,
+                dialect=resolved.dialect,
             )
-    except HTTPException as exc:  # e.g. model not configured
+    except HTTPException as exc:
         detail = exc.detail if isinstance(exc.detail, dict) else {}
         raise fail(
             exc.status_code, detail.get("code", "error"), detail.get("message", "请求失败")
@@ -186,7 +220,6 @@ def ask(
     except QueryExecutionError as exc:
         raise fail(status.HTTP_502_BAD_GATEWAY, "query_failed", "查询执行失败") from exc
     except SQLSafetyError as exc:
-        # Compiled SQL failed the independent check: a bug, not a user mistake.
         logger.error("Compiled SQL rejected by safety check: %s", exc)
         raise fail(status.HTTP_500_INTERNAL_SERVER_ERROR, "internal_error", "内部错误") from exc
 
@@ -199,6 +232,8 @@ def ask(
             "source": source,
             "status": result.status,
             "question": question,
+            "dataset_id": str(record.id),
+            "data_source_id": str(record.data_source_id),
             "query": result.query.model_dump(mode="json") if result.query else None,
             "rows": evidence.row_count if evidence else None,
             "truncated": evidence.truncated if evidence else None,
